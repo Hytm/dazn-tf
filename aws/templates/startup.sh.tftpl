@@ -1,0 +1,213 @@
+#!/usr/bin/env bash
+set -euxo pipefail
+
+# Template variables
+NODE_INDEX="${node_index}"
+CLUSTER_SIZE="${cluster_size}"
+NAMESPACE="${aerospike_namespace}"
+SERVICE_PORT="${aerospike_service_port}"
+DOWNLOAD_URL="${enterprise_download_url}"
+FEATURE_SECRET_ARN="${feature_secret_arn}"
+AWS_REGION="${aws_region}"
+OVERPROVISIONING_PCT="${overprovisioning_pct}"
+PARTITIONS_PER_NVME="${partitions_per_nvme}"
+DATA_STORAGE_TYPE="${data_storage_type}"
+PI_STORAGE_TYPE="${pi_storage_type}"
+SI_STORAGE_TYPE="${si_storage_type}"
+COMPRESSION="${compression}"
+PARTITION_TREE_SPRIGS="${partition_tree_sprigs}"
+DATA_MEMORY_PCT="${data_memory_pct}"did you
+REPLICATION_FACTOR="${replication_factor}"
+DEFAULT_TTL="${default_ttl}"
+
+# Install deps
+apt-get update -y
+apt-get install -y curl jq nvme-cli parted unzip
+if ! command -v aws &>/dev/null; then
+  curl -fsSL "https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip" -o /tmp/awscliv2.zip
+  unzip -q /tmp/awscliv2.zip -d /tmp
+  /tmp/aws/install
+fi
+
+# NVMe detection — instance store vs EBS via model number
+NVME_DEVICES=()
+for dev in /dev/nvme*n1; do
+  [ -b "$dev" ] || continue
+  MODEL=$(nvme id-ctrl "$dev" -o json 2>/dev/null | jq -r '.mn' | xargs)
+  [ "$MODEL" = "Amazon EC2 NVMe Instance Storage" ] && NVME_DEVICES+=("$dev")
+done
+echo "Detected $${#NVME_DEVICES[@]} NVMe instance store device(s): $${NVME_DEVICES[*]:-none}"
+
+# Partition NVMe devices
+USABLE_PCT=$((100 - OVERPROVISIONING_PCT))
+PART_SIZE_PCT=$((USABLE_PCT / PARTITIONS_PER_NVME))
+ALL_PARTITIONS=()
+for dev in "$${NVME_DEVICES[@]}"; do
+  wipefs -a "$dev" || true
+  parted -s "$dev" mklabel gpt
+  START_PCT=0
+  for ((p=1; p<=PARTITIONS_PER_NVME; p++)); do
+    END_PCT=$((START_PCT + PART_SIZE_PCT))
+    parted -s "$dev" mkpart primary "$${START_PCT}%" "$${END_PCT}%"
+    START_PCT=$END_PCT
+  done
+  sleep 1; partprobe "$dev" 2>/dev/null || true; sleep 1
+  for ((p=1; p<=PARTITIONS_PER_NVME; p++)); do
+    [ -b "$${dev}p$${p}" ] && ALL_PARTITIONS+=("$${dev}p$${p}")
+  done
+done
+TOTAL_PARTS=$${#ALL_PARTITIONS[@]}
+
+# Allocate partitions to data/PI/SI
+DATA_PARTITIONS=(); PI_PARTITIONS=(); SI_PARTITIONS=()
+if [ "$DATA_STORAGE_TYPE" = "DISK" ]; then
+  RESERVED=0
+  [ "$PI_STORAGE_TYPE" = "DISK" ] && RESERVED=$((RESERVED+1))
+  [ "$SI_STORAGE_TYPE" = "DISK" ] && RESERVED=$((RESERVED+1))
+  DATA_PER=$((PARTITIONS_PER_NVME - RESERVED))
+  IDX=0
+  for dev in "$${NVME_DEVICES[@]}"; do
+    for ((p=1; p<=PARTITIONS_PER_NVME; p++)); do
+      PART="$${ALL_PARTITIONS[$IDX]}"
+      if [ "$p" -le "$DATA_PER" ]; then DATA_PARTITIONS+=("$PART")
+      elif [ "$PI_STORAGE_TYPE" = "DISK" ] && [ "$p" -eq $((DATA_PER+1)) ]; then PI_PARTITIONS+=("$PART")
+      elif [ "$SI_STORAGE_TYPE" = "DISK" ]; then SI_PARTITIONS+=("$PART"); fi
+      IDX=$((IDX+1))
+    done
+  done
+else
+  if [ "$PI_STORAGE_TYPE" = "DISK" ] && [ "$SI_STORAGE_TYPE" = "DISK" ]; then
+    HALF=$((TOTAL_PARTS/2))
+    PI_PARTITIONS=("$${ALL_PARTITIONS[@]:0:$HALF}")
+    SI_PARTITIONS=("$${ALL_PARTITIONS[@]:$HALF}")
+  elif [ "$PI_STORAGE_TYPE" = "DISK" ]; then PI_PARTITIONS=("$${ALL_PARTITIONS[@]}")
+  elif [ "$SI_STORAGE_TYPE" = "DISK" ]; then SI_PARTITIONS=("$${ALL_PARTITIONS[@]}"); fi
+fi
+
+# Erase data partitions so Aerospike accepts them as raw devices
+# blkdiscard may silently no-op on some NVMe, so always dd zero the header
+for part in "$${DATA_PARTITIONS[@]}"; do
+  blkdiscard "$part" 2>/dev/null || true
+  dd if=/dev/zero of="$part" bs=1M count=10 oflag=direct 2>/dev/null || true
+done
+
+# Format and mount flash index partitions
+PI_MOUNTS=()
+for i in "$${!PI_PARTITIONS[@]}"; do
+  MOUNT="/mnt/piflash$${i}"; mkfs.ext4 -F "$${PI_PARTITIONS[$i]}"; mkdir -p "$MOUNT"
+  mount "$${PI_PARTITIONS[$i]}" "$MOUNT"; PI_MOUNTS+=("$MOUNT")
+done
+SI_MOUNTS=()
+for i in "$${!SI_PARTITIONS[@]}"; do
+  MOUNT="/mnt/siflash$${i}"; mkfs.ext4 -F "$${SI_PARTITIONS[$i]}"; mkdir -p "$MOUNT"
+  mount "$${SI_PARTITIONS[$i]}" "$MOUNT"; SI_MOUNTS+=("$MOUNT")
+done
+
+# Download & install Aerospike
+curl -fsSL "$DOWNLOAD_URL" -o /tmp/aero-ent.tgz
+tar -xzf /tmp/aero-ent.tgz -C /tmp
+INSTALL_DIR=""
+for d in /tmp/aerospike-server-enterprise_*; do [ -d "$d" ] && INSTALL_DIR="$d" && break; done
+[ -z "$INSTALL_DIR" ] && echo "No Aerospike dir found" >&2 && exit 1
+cd "$INSTALL_DIR"; chmod +x asinstall || true; ./asinstall
+systemctl stop aerospike || true
+
+# Fetch feature key
+mkdir -p /etc/aerospike
+aws secretsmanager get-secret-value --secret-id "$FEATURE_SECRET_ARN" \
+  --region "$AWS_REGION" --query SecretString --output text > /etc/aerospike/features.conf
+chmod 600 /etc/aerospike/features.conf
+
+# Build storage-engine block
+STORAGE_ENGINE_BLOCK=""
+if [ "$DATA_STORAGE_TYPE" = "DISK" ]; then
+  DL=""; for part in "$${DATA_PARTITIONS[@]}"; do DL="$${DL}    device $part\n"; done
+  CL=""; [ "$COMPRESSION" != "none" ] && CL="    compression $COMPRESSION\n"
+  STORAGE_ENGINE_BLOCK="  storage-engine device {\n$${DL}$${CL}  }"
+else
+  TOTAL_MEM_KB=$(grep MemTotal /proc/meminfo | awk '{print $2}')
+  DATA_SIZE_GB=$((TOTAL_MEM_KB / 1024 / 1024 * DATA_MEMORY_PCT / 100))
+  [ "$DATA_SIZE_GB" -lt 1 ] && DATA_SIZE_GB=1
+  CL=""; [ "$COMPRESSION" != "none" ] && CL="    compression $COMPRESSION\n"
+  STORAGE_ENGINE_BLOCK="  storage-engine memory {\n    data-size $${DATA_SIZE_GB}G\n$${CL}  }"
+fi
+
+# Build index-type blocks
+INDEX_TYPE_BLOCK=""
+if [ "$PI_STORAGE_TYPE" = "DISK" ]; then
+  ML=""; for mnt in "$${PI_MOUNTS[@]}"; do ML="$${ML}    mount $mnt\n"; done
+  INDEX_TYPE_BLOCK="\n  index-type flash {\n$${ML}    mounts-budget 0\n  }\n  partition-tree-sprigs $PARTITION_TREE_SPRIGS"
+fi
+SINDEX_TYPE_BLOCK=""
+if [ "$SI_STORAGE_TYPE" = "DISK" ]; then
+  ML=""; for mnt in "$${SI_MOUNTS[@]}"; do ML="$${ML}    mount $mnt\n"; done
+  SINDEX_TYPE_BLOCK="\n  sindex-type flash {\n$${ML}    mounts-budget 0\n  }"
+fi
+
+# Write aerospike.conf
+cat >/etc/aerospike/aerospike.conf <<CFG
+service {
+  proto-fd-max 50000
+  microsecond-histograms true
+  cluster-name testcluster
+}
+logging {
+  console {
+    context any info
+  }
+}
+network {
+  service {
+    address any
+    port $SERVICE_PORT
+  }
+  heartbeat {
+    mode mesh
+    port 3002
+    ${mesh_seeds}
+    protocol v3
+  }
+  fabric {
+    port 3001
+  }
+  info {
+    port 3003
+  }
+}
+namespace $NAMESPACE {
+  nsup-period 120
+  nsup-threads 2
+  replication-factor $REPLICATION_FACTOR
+  default-ttl $DEFAULT_TTL
+$(echo -e "$STORAGE_ENGINE_BLOCK")
+$(echo -e "$INDEX_TYPE_BLOCK")
+$(echo -e "$SINDEX_TYPE_BLOCK")
+}
+CFG
+
+# Directories & permissions
+AS_USER="aerospike"; AS_GROUP="aerospike"
+id "$AS_USER" >/dev/null 2>&1 || { AS_USER="root"; AS_GROUP="root"; }
+mkdir -p /var/lib/aerospike/smd /var/run/aerospike /var/log/aerospike /opt/aerospike/usr/udf/lua /opt/aerospike/data
+chown -R $AS_USER:$AS_GROUP /var/lib/aerospike /var/run/aerospike /var/log/aerospike /opt/aerospike/usr/udf /opt/aerospike/data
+for mnt in "$${PI_MOUNTS[@]}" "$${SI_MOUNTS[@]}"; do chown -R $AS_USER:$AS_GROUP "$mnt"; done
+chmod 755 /var/lib/aerospike /var/run/aerospike /var/log/aerospike /opt/aerospike/usr/udf
+chmod 750 /opt/aerospike/data; chmod 700 /var/lib/aerospike/smd
+
+# Start and wait for cluster
+systemctl enable aerospike; systemctl start aerospike
+READY_TIMEOUT=600; START_TS=$(date +%s)
+while :; do
+  STATS=$(asinfo -h 127.0.0.1 -p $SERVICE_PORT -v statistics 2>/dev/null || true)
+  if echo "$STATS" | grep -q 'cluster_size='; then
+    SIZE=$(echo "$STATS" | sed -n 's/.*cluster_size=\([0-9]\+\).*/\1/p')
+    MIG=$(echo "$STATS" | sed -n 's/.*migrate_partitions_remaining=\([0-9]\+\).*/\1/p')
+    [ -z "$MIG" ] && MIG=0
+    [ "$SIZE" -eq "$CLUSTER_SIZE" ] && [ "$MIG" -eq 0 ] && break
+  fi
+  NOW=$(date +%s)
+  [ $((NOW - START_TS)) -ge $READY_TIMEOUT ] && echo "Timeout waiting for cluster" >&2 && exit 1
+  sleep 3
+done
+IP=$(hostname -I | awk '{print $1}')
+echo "Enterprise cluster up. Connect with: aql -h $IP -p $SERVICE_PORT"
